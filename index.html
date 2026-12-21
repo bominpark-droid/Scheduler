@@ -2,6 +2,30 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
+<script>
+// 북마크 링크(#u=웹앱주소&t=토큰&b=예산)로 열었으면 설정을 이 기기에 저장하고,
+// 화면 주소에서 해시를 바로 지운다. 방문 기록에 남지 않도록 다른 코드보다 먼저 돈다.
+window.svApplyHash = function(){
+  var h = location.hash;
+  if(!h || h.length < 2) return null;
+  var p;
+  try{ p = new URLSearchParams(h.slice(1)); }catch(e){ return null; }
+  if(!p.has('u') && !p.has('t') && !p.has('b')) return null;
+  try{ history.replaceState(history.state, '', location.pathname + location.search); }
+  catch(e){ try{ location.hash = ''; }catch(_){} }
+  var u = (p.get('u') || '').trim(), t = (p.get('t') || '').trim(), b = (p.get('b') || '').trim();
+  if(!/^https:\/\/script\.google\.com\/\S+$/.test(u)) return { ok:false, msg:'북마크 링크의 웹 앱 주소가 https://script.google.com/ 으로 시작하지 않아 저장하지 않았습니다.' };
+  if(!t || /\s/.test(t) || t.length > 200) return { ok:false, msg:'북마크 링크에 토큰이 없거나 형식이 맞지 않아 저장하지 않았습니다.' };
+  if(b && !/^\d{1,4}$/.test(b)) return { ok:false, msg:'북마크 링크의 하루 시간(분)이 숫자가 아니어서 저장하지 않았습니다.' };
+  try{
+    localStorage.setItem('sv3_url', u);
+    localStorage.setItem('sv3_token', t);
+    if(b) localStorage.setItem('sv3_budget', b);
+  }catch(e){ return { ok:false, msg:'이 브라우저에 설정을 저장하지 못했습니다. 개인정보 보호 모드인지 확인해 주세요.' }; }
+  return { ok:true };
+};
+window.svHashResult = window.svApplyHash();
+</script>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -264,6 +288,8 @@ nav.tabs button.on .n{color:var(--bg);opacity:.7}
   <div class="field"><label>토큰 (Config 탭 ADMIN_TOKEN과 똑같이, 대소문자 구분)</label><input id="sToken" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></div>
   <div class="field"><label>하루에 쓸 수 있는 시간(분)</label><input id="sBudget" type="number" inputmode="numeric"></div>
   <p class="note" id="sInfo">이 기기에만 저장됩니다. 할 일의 원본은 구글 시트입니다.</p>
+  <div class="field"><div class="moves"><button id="sLink">내 북마크 링크 복사</button></div>
+    <p class="note" id="sLinkInfo">브라우저가 저장값을 지워도, 이 링크를 북마크해 두고 열면 설정이 다시 채워집니다.</p></div>
   <div class="acts"><button class="del" id="sTest">연결 확인</button><button class="save" id="sSave">저장</button></div>
 </div>
 
@@ -275,7 +301,7 @@ nav.tabs button.on .n{color:var(--bg);opacity:.7}
 (function(){
 'use strict';
 const $ = s => document.querySelector(s);
-const APP_VERSION = 'v5';
+const APP_VERSION = 'v6';
 
 // 예전 버전이 남긴 서비스워커·캐시를 지운다 (옛 화면이 계속 뜨는 문제 방지)
 try{ if('serviceWorker' in navigator) navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>r.unregister())).catch(()=>{}); }catch(e){}
@@ -718,10 +744,71 @@ document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeSheets(); });
 // ---------- 설정 ----------
 function openSettings(){ $('#sUrl').value=S.url; $('#sToken').value=S.token; $('#sBudget').value=S.budget; openSheet('#settings'); }
 $('#gear').onclick=openSettings;
+
+// 북마크 링크: 설정을 주소 뒤 해시에 담아 두면, 브라우저가 저장값을 지워도 링크로 다시 채울 수 있다.
+const LINK_WARN='이 링크는 비밀번호와 같으니 남에게 보내지 마세요.';
+function okUrl(u){ return /^https:\/\/script\.google\.com\/\S+$/.test(u); }
+function bookmarkLink(u,t,b){
+  let h='#u='+encodeURIComponent(u)+'&t='+encodeURIComponent(t);
+  if(b) h+='&b='+encodeURIComponent(String(b));
+  return location.origin+location.pathname+h;
+}
+function copyText(txt){
+  if(navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(txt).catch(()=>legacyCopy(txt));
+  return legacyCopy(txt);
+}
+function legacyCopy(txt){
+  return new Promise((res,rej)=>{
+    const ta=document.createElement('textarea'); ta.value=txt; ta.setAttribute('readonly','');
+    ta.style.cssText='position:fixed;top:0;left:0;opacity:0;';
+    document.body.appendChild(ta); ta.select();
+    let ok=false; try{ ok=document.execCommand('copy'); }catch(e){}
+    ta.remove(); ok?res():rej(new Error('copy failed'));
+  });
+}
+$('#sLink').onclick=()=>{
+  const u=$('#sUrl').value.trim(), t=$('#sToken').value.trim(), b=+$('#sBudget').value||360;
+  const info=$('#sLinkInfo');
+  if(!okUrl(u)){ info.textContent='웹 앱 주소가 https://script.google.com/ 으로 시작해야 링크를 만들 수 있습니다.'; return; }
+  if(!t){ info.textContent='토큰을 먼저 넣어 주세요.'; return; }
+  copyText(bookmarkLink(u,t,b)).then(
+    ()=>{ info.innerHTML='<b>링크를 복사했습니다.</b> 북마크에 붙여 넣어 저장해 두세요. '+LINK_WARN; },
+    ()=>{ info.textContent='복사하지 못했습니다. 다시 눌러 주세요.'; });
+};
+// 주소 칸에 북마크 링크를 통째로 붙여 넣으면 주소·토큰·시간 칸을 나눠 채운다 (Dock 웹 앱처럼 주소창이 없을 때).
+function splitLink(v){
+  const i=v.indexOf('#'); if(i<0) return null;
+  let p; try{ p=new URLSearchParams(v.slice(i+1)); }catch(e){ return null; }
+  if(!p.has('u')) return null;
+  return { u:(p.get('u')||'').trim(), t:(p.get('t')||'').trim(), b:(p.get('b')||'').trim() };
+}
+$('#sUrl').addEventListener('input',()=>{
+  const r=splitLink($('#sUrl').value.trim()); if(!r) return;
+  $('#sUrl').value=r.u; if(r.t) $('#sToken').value=r.t; if(/^\d{1,4}$/.test(r.b)) $('#sBudget').value=r.b;
+  $('#sInfo').textContent = okUrl(r.u) ? '북마크 링크에서 주소와 토큰을 채웠습니다. 저장을 눌러 주세요.' : '붙여 넣은 링크의 웹 앱 주소가 https://script.google.com/ 으로 시작하지 않습니다.';
+});
+
+// 브라우저에 이 사이트 저장값을 되도록 지우지 말라고 요청한다 (안 되어도 앱은 그대로 동작).
+function askPersist(){
+  try{
+    if(navigator.storage && navigator.storage.persist)
+      navigator.storage.persisted().then(p=>p||navigator.storage.persist()).catch(()=>{});
+  }catch(e){}
+}
+function afterHash(r){
+  if(!r) return;
+  if(r.ok){
+    S.url=store.get('sv3_url',''); S.token=store.get('sv3_token',''); S.budget=+store.get('sv3_budget','360')||360;
+    authBad=false; backoff=0; askPersist(); toast('북마크 링크에서 설정을 불러왔어요');
+  }else{
+    openSettings(); $('#sInfo').textContent=r.msg;
+  }
+}
+window.addEventListener('hashchange',()=>{ const r=window.svApplyHash&&window.svApplyHash(); if(r){ afterHash(r); if(r.ok){ syncLabel(); load(); } } });
 $('#sSave').onclick=()=>{
   S.url=$('#sUrl').value.trim(); S.token=$('#sToken').value.trim(); S.budget=+$('#sBudget').value||360;
   store.set('sv3_url',S.url); store.set('sv3_token',S.token); store.set('sv3_budget',String(S.budget));
-  authBad=false; backoff=0; closeSheets(); load();
+  authBad=false; backoff=0; askPersist(); closeSheets(); load();
 };
 $('#sTest').onclick=async()=>{
   const u=$('#sUrl').value.trim(); if(!u){ $('#sInfo').textContent='주소를 먼저 넣어 주세요.'; return; }
@@ -788,6 +875,8 @@ $('#sync').onclick=()=>{ backoff=0; if(queue.length) flush(); else load(); };
 document.addEventListener('visibilitychange',()=>{ if(!document.hidden){ today=kstToday(); backoff=0; load(); } });
 window.addEventListener('online',()=>{ backoff=0; flush(); });
 
+if(S.url) askPersist();
+afterHash(window.svHashResult);
 fillProjects(); render(); syncLabel(); load();
 })();
 </script>

@@ -1,4 +1,5 @@
-const CACHE = 'sp-personal-v3';
+// 캐시 이름 끝의 버전은 index.html 의 APP_VERSION 과 맞춘다. 이름이 바뀌면 예전 캐시는 activate 때 지워진다.
+const CACHE = 'sp-personal-v6';
 const ASSETS = [
   '/Scheduler/',
   '/Scheduler/index.html',
