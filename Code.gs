@@ -1,5 +1,13 @@
 /**
- * 스케줄러 v5 — Apps Script 백엔드 (수석비서 연동)
+ * 스케줄러 v6 — Apps Script 백엔드 + 화면 (수석비서 연동)
+ *
+ * v6에서 바뀐 점 (2026-12-21)
+ *  - 화면(App.html)을 이 웹 앱이 직접 띄운다. 주소·토큰을 넣는 칸이 없다.
+ *  - 배포는 <실행 사용자: 나> + <액세스 권한: 나만>. 구글 로그인이 곧 인증이라 다른 사람은 열 수 없다.
+ *  - 화면과 서버는 google.script.run(appRead / appWrite / appPing)으로 주고받는다.
+ *  - 배포 설정을 잘못 골라도 자료가 새지 않도록, 주인 계정이 아니면 읽기·쓰기를 거절한다 (Config OWNER_CHECK=끔 으로 끌 수 있음).
+ *  - 예전 JSON 읽기(doGet)는 토큰이 있어야 답한다. ping 만 토큰 없이 답한다.
+ *  - 하루 시간(분)은 Config 탭 DAILY_MINUTES 에 저장한다.
  * 시트: <스케쥴러 개인용>  탭: Tasks / Log / Config / AI가이드
  * 본부 시트: Config의 HQ_SHEET_ID (<수석비서 - 모든 업무>)  탭: Orders / Reports / Status / Teams / 프로젝트 마스터
  *
@@ -17,14 +25,16 @@
  *  - 같은 요청이 두 번 와도 결과가 같다 (재시도 안전).
  *  - 서버가 바쁘거나 오류가 나도 항상 JSON으로 답한다 (앱의 <저장 실패: Unexpected token> 방지).
  *
- * 배포: 이 파일 전체를 Code.gs에 붙여넣고 저장
- *       → 배포 → 배포 관리 → 연필(수정) → 버전: 새 버전 → 배포   (주소는 그대로 유지됨)
+ * 배포: 이 파일 전체를 Code.gs에, App.html 전체를 HTML 파일 <App>에 붙여넣고 저장
+ *       → 배포 → 배포 관리 → 연필(수정) → 버전: 새 버전, 실행 사용자: 나, 액세스 권한: 나만 → 배포
+ *       (기존 배포를 고치면 주소는 그대로. 북마크는 깃허브 주소가 아니라 이 웹 앱 주소(/exec)로 만든다)
  * 선택: 편집기 위쪽 함수 목록에서 installTriggers 를 한 번 실행하면
  *       매일 새벽 반복 할 일 되살리기 + 오래된 완료·삭제 정리가 자동으로 돈다.
  */
 
 const SHEET_ID = '1qGFfbeqUBn6tViJKn0vm2nckAb5eb5vYp6ht8Fp-VA4';
-const VERSION = 'v5';
+const VERSION = 'v6';
+const ICON_URL = 'https://bominpark-droid.github.io/Scheduler/icon-192.png';
 const FEATURES = ['hq'];
 const TZ = 'Asia/Seoul';
 
@@ -165,13 +175,62 @@ function log_(who, action, id, title, detail){
 
 function publicTask_(t){ const o = {}; COLS.forEach(k => o[k] = t[k]); return o; }
 
-// ---------------- 읽기 ----------------
+// ---------------- 화면 ----------------
+/** 주소만 열면 화면을 띄운다. ?action=... 으로 부르면 예전처럼 JSON 으로 답한다. */
 function doGet(e){
-  try {
-    const p = (e && e.parameter) || {};
-    if (p.action === 'ping') return json_({ ok: true, version: VERSION, features: FEATURES, today: todayStr_(), hq: !!hqBook_() });
-    if (p.action === 'config'){ const c = config_(); delete c.ADMIN_TOKEN; return json_({ ok: true, version: VERSION, config: c }); }
+  const p = (e && e.parameter) || {};
+  if (p.action) return apiGet_(p);
+  if (!ownerOk_()) return ContentService.createTextOutput(
+    '이 스케줄러는 주인 구글 계정으로 로그인했을 때만 열립니다. 브라우저에 주인 계정으로 로그인했는지, ' +
+    'Apps Script 배포의 액세스 권한이 "나만"인지 확인해 주세요.');
+  const out = HtmlService.createHtmlOutputFromFile('App')
+    .setTitle('스케줄러')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover');
+  try { out.setFaviconUrl(ICON_URL); } catch (err) {}
+  return out;
+}
 
+/** 지금 이 웹 앱을 연 사람이 스크립트 주인인지. 배포를 <모든 사용자>로 잘못 열어 둬도 자료가 나가지 않게 한 번 더 막는다. */
+function ownerOk_(){
+  try {
+    if (String(config_().OWNER_CHECK || '').trim() === '끔') return true;
+    const me = Session.getEffectiveUser().getEmail();
+    const who = Session.getActiveUser().getEmail();
+    return !!who && who === me;
+  } catch (err) { return false; }
+}
+
+// ---------------- 화면이 부르는 함수 (google.script.run) ----------------
+function appPing(){
+  if (!ownerOk_()) return { ok: false, version: VERSION, error: 'not-owner', fatal: true };
+  return { ok: true, version: VERSION, features: FEATURES, today: todayStr_(), hq: !!hqBook_() };
+}
+function appRead(opts){
+  if (!ownerOk_()) return { ok: false, version: VERSION, error: 'not-owner', fatal: true };
+  return readData_(opts || {});
+}
+function appWrite(body){
+  if (!ownerOk_()) return { ok: false, version: VERSION, error: 'not-owner', fatal: true };
+  return writeData_(body || {});
+}
+
+// ---------------- 예전 방식 JSON (토큰 필요, ping 만 예외) ----------------
+function apiGet_(p){
+  try {
+    if (p.action === 'ping') return json_({ ok: true, version: VERSION, features: FEATURES, today: todayStr_() });
+    const c = config_();
+    if (!c.ADMIN_TOKEN || p.token !== c.ADMIN_TOKEN) return json_({ ok: false, version: VERSION, error: 'unauthorized', fatal: true });
+    if (p.action === 'config'){ delete c.ADMIN_TOKEN; return json_({ ok: true, version: VERSION, config: c }); }
+    if (p.action === 'read') return json_(readData_(p));
+    return json_({ ok: false, version: VERSION, error: 'unknown action' });
+  } catch (err) {
+    return json_({ ok: false, version: VERSION, error: String(err && err.message || err) });
+  }
+}
+
+// ---------------- 읽기 ----------------
+function readData_(p){
+  try {
     let data = readAll_();
     const needs = data.rows.some((t, i) => !t.id || t.order === '' || data.rows.findIndex(x => x.id === t.id) !== i
                                          || (t.status === '완료' && (t.today || !t.doneAt)));
@@ -184,9 +243,10 @@ function doGet(e){
     let hq = null;
     if (p.hq !== '0') hq = readHq_(data);          // 본부 시트 (없거나 못 열면 null)
     const tasks = data.rows.filter(t => t.status !== '삭제').map(publicTask_);
-    return json_({ ok: true, version: VERSION, features: FEATURES, today: todayStr_(), tasks, hq });
+    const budget = num_(config_().DAILY_MINUTES);
+    return { ok: true, version: VERSION, features: FEATURES, today: todayStr_(), tasks, hq, budget: budget || null };
   } catch (err) {
-    return json_({ ok: false, version: VERSION, error: String(err && err.message || err) });
+    return { ok: false, version: VERSION, error: String(err && err.message || err) };
   }
 }
 
@@ -302,28 +362,35 @@ function ackReport_(op){
 }
 
 // ---------------- 쓰기 ----------------
+/** 예전 방식(외부 프로그램)으로 쓸 때. 토큰이 맞아야 한다. 액세스 권한이 <나만>이면 주인 말고는 여기까지 오지도 못한다. */
 function doPost(e){
   let body = {};
   try { body = JSON.parse(e.postData.contents); }
   catch (err) { return json_({ ok: false, version: VERSION, error: 'bad json' }); }
-
   try {
     const c = config_();
     if (c.ADMIN_TOKEN && body.token !== c.ADMIN_TOKEN) return json_({ ok: false, version: VERSION, error: 'unauthorized', fatal: true });
+  } catch (err) {
+    return json_({ ok: false, version: VERSION, error: String(err && err.message || err), retry: true });
+  }
+  return json_(writeData_(body));
+}
 
+function writeData_(body){
+  try {
     const lock = LockService.getScriptLock();
-    if (!lock.tryLock(20000)) return json_({ ok: false, version: VERSION, error: 'busy', retry: true });
+    if (!lock.tryLock(20000)) return { ok: false, version: VERSION, error: 'busy', retry: true };
     try {
       const who = body.who || 'app';
       const data = readAll_();
       const ops = body.action === 'batch' ? (body.ops || []) : [body];
       const results = ops.map(op => runOp_(data.sh, data.rows, op, who));
       SpreadsheetApp.flush();
-      if (body.action === 'batch') return json_({ ok: results.every(r => r.ok), version: VERSION, results });
-      const r = results[0]; r.version = VERSION; return json_(r);
+      if (body.action === 'batch') return { ok: results.every(r => r.ok), version: VERSION, results };
+      const r = results[0]; r.version = VERSION; return r;
     } finally { lock.releaseLock(); }
   } catch (err) {
-    return json_({ ok: false, version: VERSION, error: String(err && err.message || err), retry: true });
+    return { ok: false, version: VERSION, error: String(err && err.message || err), retry: true };
   }
 }
 
@@ -338,8 +405,23 @@ function runOp_(sh, rows, op, who){
     case 'reorder': return reorder_(sh, rows, op.items || [], who);
     case 'delegate': return delegate_(sh, rows, op, who);
     case 'ack':      return ackReport_(op);
+    case 'budget':   return setConfig_('DAILY_MINUTES', op.minutes);
     default:        return { ok: false, error: 'unknown action', fatal: true };
   }
+}
+
+/** Config 탭에 값 하나를 쓴다 (없으면 줄을 더한다). 지금은 하루 시간(분)만 쓴다. */
+function setConfig_(key, value){
+  const n = num_(value);
+  if (key !== 'DAILY_MINUTES' || n === '' || n < 0 || n > 1440) return { ok: false, error: 'bad value', fatal: true };
+  const sh = sheet_('Config');
+  if (!sh) return { ok: false, error: 'Config 탭 없음', fatal: true };
+  const vals = sh.getDataRange().getDisplayValues();
+  for (let i = 1; i < vals.length; i++){
+    if (String(vals[i][0]).trim() === key){ sh.getRange(i + 1, 2).setValue(n); return { ok: true, key, value: n }; }
+  }
+  sh.appendRow([key, n]);
+  return { ok: true, key, value: n };
 }
 
 function cleanPatch_(p){
